@@ -1,0 +1,97 @@
+use eframe::egui;
+use std::{fs, io, path::{Path, PathBuf}};
+
+struct Entry {
+    name: String,
+    path: PathBuf,
+    is_dir: bool,
+}
+
+struct FileExplorer {
+    current_dir: PathBuf,
+    entries: Vec<Entry>,
+    error: Option<String>,
+    selected: Option<PathBuf>,
+}
+
+fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
+    let mut entries = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        entries.push(Entry {
+            name: item.file_name().to_string_lossy().into_owned(),
+            path: item.path(),
+            is_dir: item.path().is_dir(),
+        });
+    }
+    
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+
+    Ok(entries)
+}
+
+impl FileExplorer {
+    fn new() -> Self {
+        let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
+        let entries = read_entries(&current_dir).unwrap_or_default();
+        Self { current_dir, entries, error: None, selected: None }
+    }
+    fn navigate(&mut self, path: PathBuf) {
+        match read_entries(&path) {
+            Ok(entries) => {
+                self.current_dir = path;
+                self.entries = entries;
+                self.error = None;
+                self.selected = None;
+            }
+            Err(e) => {
+                self.error = Some(format!("Can't open {}: {e}", path.display()));
+            }
+        }
+    }
+}
+
+impl eframe::App for FileExplorer {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let mut target: Option<PathBuf> = None;
+
+        egui::CentralPanel::default().show(ui, |ui| {
+            if ui.button("⬆ Up").clicked() {
+                if let Some(parent) = self.current_dir.parent() {
+                    target = Some(parent.to_path_buf());
+                }
+            }
+            ui.heading(self.current_dir.display().to_string());
+
+            if let Some(err) = &self.error {
+                ui.colored_label(egui::Color32::RED, err);
+            }
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for entry in &self.entries {
+                    let icon = if entry.is_dir { "📁" } else { "📄" };
+                    let response = ui.selectable_label(false, format!("{icon} {}", entry.name));
+                    if response.double_clicked() && entry.is_dir {
+                        target = Some(entry.path.clone());
+                    }
+                }
+            });
+        });
+
+        if let Some(path) = target {
+            self.navigate(path);
+        }
+    }
+}
+
+fn main() -> eframe::Result {
+    eframe::run_native(
+        "NovaFM",
+        eframe::NativeOptions::default(),
+        Box::new(|_cc| Ok(Box::new(FileExplorer::new()))),
+    )
+}
