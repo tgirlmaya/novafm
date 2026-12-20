@@ -76,7 +76,7 @@ impl eframe::App for FileExplorer {
                 for entry in &self.entries {
                     let icon = if entry.is_dir { "📁" } else { "📄" };
                     let is_selected = self.selected.as_ref() == Some(&entry.path);
-                    let response = ui.selectable_label(false, format!("{icon} {}", entry.name));
+                    let response = ui.selectable_label(is_selected, format!("{icon} {}", entry.name));
                     
                     if response.clicked() {
                         clicked = Some(entry.path.clone());
