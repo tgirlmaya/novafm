@@ -1,5 +1,5 @@
 use eframe::egui;
-use std::{fs, io, path::{Path, PathBuf}};
+use std::{fs, io, path::{Path, PathBuf}, sync::mpsc};
 
 struct Entry {
     name: String,
@@ -18,6 +18,12 @@ struct FileExplorer {
     rename_text: String,
     pending_g: bool,
     show_hidden: bool,
+    places: Vec<Place>,
+    tasks: Vec<Task>,
+    next_task_id: u64,
+    tx: mpsc::Sender<TaskDone>,
+    rx: mpsc::Receiver<TaskDone>,
+    clipboard: Option<PathBuf>
 }
 
 fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
@@ -42,10 +48,94 @@ fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
+struct Place {
+    icon: &'static str,
+    name: &'static str,
+    path: PathBuf,
+}
+
+struct Task {
+    id: u64,
+    label: String,
+}
+
+struct TaskDone {
+    id: u64,
+    result: Result<(), String>,
+}
+
+fn default_places() -> Vec<Place> {
+    let candidates = [
+        ("\u{f015}", "Home", dirs::home_dir()),
+        ("\u{f108}", "Desktop", dirs::desktop_dir()),
+        ("\u{f15c}", "Documents", dirs::document_dir()),
+        ("\u{f019}", "Downloads", dirs::download_dir()),
+        ("\u{f03e}", "Pictures", dirs::picture_dir()),
+        ("\u{f001}", "Music", dirs::audio_dir()),
+        ("\u{f03d}", "Videos", dirs::video_dir()),
+    ];
+
+    let mut places: Vec<Place> = candidates
+        .into_iter()
+        .filter_map(|(icon, name, path)| {
+            path.filter(|p| p.exists()).map(|path| Place { icon, name, path })
+        })
+        .collect();
+
+    #[cfg(unix)]
+    places.push(Place { icon: "\u{f0a0}", name: "Root", path: PathBuf::from("/") });
+
+    places
+}
+
+fn human_size(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut size = bytes as f64;
+    let mut unit = 0;
+    while size >= 1024.0 && unit < UNITS.len() - 1 {
+        size /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{bytes} B")
+    } else {
+        format!("{size:.1} {}", UNITS[unit])
+    }
+}
+
+/// Picks "name", or "name copy 1", "name copy 2"... so we never overwrite.
+fn unique_dest(dir: &Path, src: &Path) -> PathBuf {
+    let name = src
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "copy".to_string());
+    let mut dest = dir.join(&name);
+    let mut n = 1;
+    while dest.exists() {
+        dest = dir.join(format!("{name} copy {n}"));
+        n += 1;
+    }
+    dest
+}
+
+fn copy_recursive(src: &Path, dest: &Path) -> io::Result<()> {
+    if src.is_dir() {
+        fs::create_dir_all(dest)?;
+        for item in fs::read_dir(src)? {
+            let item = item?;
+            copy_recursive(&item.path(), &dest.join(item.file_name()))?;
+        }
+    } else {
+        fs::copy(src, dest)?;
+    }
+    Ok(())
+}
+
 impl FileExplorer {
     fn new() -> Self {
         let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let entries = read_entries(&current_dir).unwrap_or_default();
+        let (tx, rx) = mpsc::channel();
         Self {
             current_dir,
             entries,
@@ -56,6 +146,12 @@ impl FileExplorer {
             rename_text: String::new(),
             pending_g: false,
             show_hidden: false,
+            places: default_places(),
+            tasks: Vec::new(),
+            next_task_id: 0,
+            tx,
+            rx,
+            clipboard: None,
         }
     }
 
@@ -81,10 +177,39 @@ impl FileExplorer {
             self.entries = entries;
         }
     }
+
+    fn spawn_task<F>(&mut self, ctx: &egui::Context, label: String, work: F)
+    where
+        F: FnOnce() -> Result<(), String> + Send + 'static,
+    {
+        let id = self.next_task_id;
+        self.next_task_id += 1;
+        self.tasks.push(Task { id, label });
+
+        let tx = self.tx.clone();
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let result = work();
+            let _ = tx.send(TaskDone { id, result });
+            ctx.request_repaint();
+        });
+    }
 }
 
 impl eframe::App for FileExplorer {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let mut any_finished = false;
+        while let Ok(done) = self.rx.try_recv() {
+            self.tasks.retain(|t| t.id != done.id);
+            if let Err(e) = done.result {
+                self.error = Some(e);
+            }
+            any_finished = true;
+        }
+        if any_finished {
+            self.reload();
+        }
+
         let mut target: Option<PathBuf> = None;
         let mut clicked: Option<PathBuf> = None;
         let mut to_open: Option<PathBuf> = None;
@@ -94,6 +219,8 @@ impl eframe::App for FileExplorer {
         let mut cancel_rename = false;
         let mut focus_search = false;
         let mut scroll_to_selected = false;
+        let mut to_copy: Option<PathBuf> = None;
+        let mut paste = false;
 
         // ---------- Keyboard shortcuts ----------
         if !ui.ctx().egui_wants_keyboard_input() {
@@ -179,6 +306,9 @@ impl eframe::App for FileExplorer {
                 if key(egui::Key::R) || key(egui::Key::F2) {
                     start_rename = Some(sel.clone());
                 }
+                if key(egui::Key::Y) {
+                    to_copy = Some(sel.clone());
+                }
             }
 
             // search, hidden toggle, escape
@@ -194,8 +324,19 @@ impl eframe::App for FileExplorer {
             }
         }
 
-        // ---------- Status bar (must come before CentralPanel) ----------
+        // ---------- Bottom bar: tasks + metadata ----------
         egui::Panel::bottom("status").show(ui, |ui| {
+            // Running tasks, one row each
+            for task in &self.tasks {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label(task.label.as_str());
+                });
+            }
+            if !self.tasks.is_empty() {
+                ui.separator();
+            }
+
             let needle = self.search.to_lowercase();
             let shown = self
                 .entries
@@ -208,17 +349,68 @@ impl eframe::App for FileExplorer {
 
             ui.horizontal(|ui| {
                 ui.weak(format!("{shown} of {} items", self.entries.len()));
+
+                // Metadata for the selected item
                 if let Some(sel) = &self.selected {
+                    if let Ok(meta) = fs::metadata(sel) {
+                        ui.separator();
+                        if let Some(name) = sel.file_name() {
+                            ui.label(name.to_string_lossy().into_owned());
+                        }
+
+                        ui.separator();
+                        let kind = if meta.is_dir() {
+                            "Folder".to_string()
+                        } else {
+                            sel.extension()
+                                .map(|e| format!("{} file", e.to_string_lossy().to_uppercase()))
+                                .unwrap_or_else(|| "File".to_string())
+                        };
+                        ui.label(kind);
+
+                        if !meta.is_dir() {
+                            ui.separator();
+                            ui.label(human_size(meta.len()));
+                        }
+
+                        if let Ok(modified) = meta.modified() {
+                            ui.separator();
+                            let dt: chrono::DateTime<chrono::Local> = modified.into();
+                            ui.label(dt.format("%Y-%m-%d %H:%M").to_string());
+                        }
+
+                        if meta.permissions().readonly() {
+                            ui.separator();
+                            ui.label("read-only");
+                        }
+                    }
+                }
+
+                if let Some(clip) = &self.clipboard {
                     ui.separator();
-                    if let Some(name) = sel.file_name() {
-                        ui.label(name.to_string_lossy().into_owned());
+                    if let Some(name) = clip.file_name() {
+                        ui.weak(format!("copied: {}", name.to_string_lossy()));
                     }
                 }
                 if self.show_hidden {
                     ui.separator();
-                    ui.label("showing hidden");
+                    ui.weak("showing hidden");
                 }
             });
+        });
+
+        // ---------- Sidebar ----------
+        egui::Panel::left("sidebar").default_size(170.0).show(ui, |ui| {
+            ui.add_space(6.0);
+            ui.strong("Places");
+            ui.separator();
+            for place in &self.places {
+                let is_current = self.current_dir == place.path;
+                let text = format!("{}  {}", place.icon, place.name);
+                if ui.selectable_label(is_current, text).clicked() {
+                    target = Some(place.path.clone());
+                }
+            }
         });
 
         // ---------- Main panel ----------
@@ -347,6 +539,14 @@ impl eframe::App for FileExplorer {
                             start_rename = Some(entry.path.clone());
                             ui.close();
                         }
+                        if ui.button("Copy").clicked() {
+                            to_copy = Some(entry.path.clone());
+                            ui.close();
+                        }
+                        if ui.button("Paste here").clicked() {
+                            paste = true;
+                            ui.close();
+                        }
                         ui.separator();
                         if ui.button("Move to Trash").clicked() {
                             to_trash = Some(entry.path.clone());
@@ -409,13 +609,34 @@ impl eframe::App for FileExplorer {
         }
 
         if let Some(path) = to_trash {
-            match trash::delete(&path) {
-                Ok(()) => {
-                    self.reload();
-                    self.selected = None;
-                }
-                Err(e) => {
-                    self.error = Some(format!("Can't trash {}: {e}", path.display()));
+            let name = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.selected = None;
+            self.spawn_task(ui.ctx(), format!("Trashing {name}"), move || {
+                trash::delete(&path).map_err(|e| format!("Can't trash {}: {e}", path.display()))
+            });
+        }
+
+        if let Some(path) = to_copy {
+            self.clipboard = Some(path);
+        }
+
+        if paste {
+            if let Some(src) = self.clipboard.clone() {
+                if src.is_dir() && self.current_dir.starts_with(&src) {
+                    self.error = Some("Can't paste a folder into itself".to_string());
+                } else {
+                    let dest = unique_dest(&self.current_dir, &src);
+                    let name = src
+                        .file_name()
+                        .map(|n| n.to_string_lossy().into_owned())
+                        .unwrap_or_default();
+                    self.spawn_task(ui.ctx(), format!("Copying {name}"), move || {
+                        copy_recursive(&src, &dest)
+                            .map_err(|e| format!("Copy failed ({}): {e}", src.display()))
+                    });
                 }
             }
         }
