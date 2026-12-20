@@ -13,6 +13,8 @@ struct FileExplorer {
     error: Option<String>,
     selected: Option<PathBuf>,
     search: String,
+    renaming: Option<PathBuf>,
+    rename_text: String,
 }
 
 fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
@@ -39,7 +41,15 @@ impl FileExplorer {
     fn new() -> Self {
         let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let entries = read_entries(&current_dir).unwrap_or_default();
-        Self { current_dir, entries, error: None, selected: None, search: String::new() }
+        Self { 
+            current_dir, 
+            entries, 
+            error: None, 
+            selected: None, 
+            search: String::new(),
+            renaming: None,
+            rename_text: String::new()
+        }
     }
     fn navigate(&mut self, path: PathBuf) {
         match read_entries(&path) {
@@ -49,6 +59,7 @@ impl FileExplorer {
                 self.error = None;
                 self.selected = None;
                 self.search.clear();
+                self.renaming = None;
             }
             Err(e) => {
                 self.error = Some(format!("Can't open {}: {e}", path.display()));
@@ -63,6 +74,9 @@ impl eframe::App for FileExplorer {
         let mut clicked: Option<PathBuf> = None;
         let mut to_open: Option<PathBuf> = None;
         let mut to_trash: Option<PathBuf> = None;
+        let mut start_rename: Option<PathBuf> = None;
+        let mut finish_rename: Option<(PathBuf, String)> = None;
+        let mut cancel_rename = false;
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -115,6 +129,19 @@ impl eframe::App for FileExplorer {
                     if !needle.is_empty() && !entry.name.to_lowercase().contains(&needle) {
                         continue;
                     }
+                    if self.renaming.as_ref() == Some(&entry.path) {
+                        let edit = ui.text_edit_singleline(&mut self.rename_text);
+                        if edit.lost_focus() {
+                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                finish_rename = Some((entry.path.clone(), self.rename_text.clone()));
+                            } else {
+                                cancel_rename = true
+                            }
+                        } else if !edit.has_focus() {
+                            edit.request_focus();
+                        }
+                        continue;
+                    }
                     let icon = if entry.is_dir { "\u{f07b}" } else { "\u{f15b}" };
                     let is_selected = self.selected.as_ref() == Some(&entry.path);
                     let response = ui.selectable_label(is_selected, format!("{icon} {}", entry.name));
@@ -146,6 +173,10 @@ impl eframe::App for FileExplorer {
                             ui.ctx().copy_text(entry.path.display().to_string());
                             ui.close();
                         }
+                        if ui.button("Rename").clicked() {
+                            start_rename = Some(entry.path.clone());
+                            ui.close();
+                        }
                         ui.separator();
                         if ui.button("Move to Trash").clicked() {
                             to_trash = Some(entry.path.clone());
@@ -167,6 +198,43 @@ impl eframe::App for FileExplorer {
         if let Some(path) = to_open {
             if let Err(e) = open::that_detached(&path) {
                 self.error = Some(format!("Can't open {}: {e}", path.display()));
+            }
+        }
+
+        if let Some(path) = start_rename {
+            self.rename_text = path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            self.renaming = Some(path);
+        }
+
+        if cancel_rename {
+            self.renaming = None;
+        }
+
+        if let Some((old_path, new_name)) = finish_rename {
+            self.renaming = None;
+            let new_name = new_name.trim();
+            let new_path = old_path.with_file_name(new_name);
+
+            if new_name.is_empty() || new_name.contains(['/', '\\']) {
+                self.error = Some("Invalid name".to_string());
+            } else if new_path == old_path {
+                // nothing to do
+            } else if new_path.exists() {
+                self.error = Some(format!("\"{new_name}\" already exists"));
+            } else {
+                match fs::rename(&old_path, &new_path) {
+                    Ok(()) => {
+                        let dir = self.current_dir.clone();
+                        self.navigate(dir);
+                        self.selected = Some(new_path);
+                    }
+                    Err(e) => {
+                        self.error = Some(format!("Can't rename {}: {e}", old_path.display()));
+                    }
+                }
             }
         }
 
