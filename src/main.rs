@@ -62,12 +62,36 @@ impl eframe::App for FileExplorer {
         let mut to_open: Option<PathBuf> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
-            if ui.button("⬆ Up").clicked() {
-                if let Some(parent) = self.current_dir.parent() {
-                    target = Some(parent.to_path_buf());
+            ui.horizontal(|ui| {
+                if ui.button("⬆ Up").clicked() {
+                    if let Some(parent) = self.current_dir.parent() {
+                        target = Some(parent.to_path_buf());
+                    }
                 }
-            }
-            ui.heading(self.current_dir.display().to_string());
+                if ui.button("🏠 Home").clicked() {
+                    if let Some(home) = dirs::home_dir() {
+                        target = Some(home);
+                    }
+                }
+            });
+
+            ui.horizontal_wrapped(|ui| {
+                let mut crumbs: Vec<&Path> = self.current_dir.ancestors().collect();
+                crumbs.reverse();
+
+                for (i, crumb) in crumbs.into_iter().enumerate() {
+                    if i > 0 {
+                        ui.label("›");
+                    }
+                    let name = match crumb.file_name() {
+                        Some(n) => n.to_string_lossy().into_owned(),
+                        None => crumb.display().to_string(),
+                    };
+                    if ui.button(name).clicked() {
+                        target = Some(crumb.to_path_buf());
+                    }
+                }
+            });
 
             if let Some(err) = &self.error {
                 ui.colored_label(egui::Color32::RED, err);
