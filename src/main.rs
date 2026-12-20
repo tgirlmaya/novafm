@@ -23,7 +23,10 @@ struct FileExplorer {
     next_task_id: u64,
     tx: mpsc::Sender<TaskDone>,
     rx: mpsc::Receiver<TaskDone>,
-    clipboard: Option<PathBuf>
+    clipboard: Option<PathBuf>,
+    theme: usize,
+    history: Vec<PathBuf>,
+    history_pos: usize,
 }
 
 fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
@@ -131,11 +134,76 @@ fn copy_recursive(src: &Path, dest: &Path) -> io::Result<()> {
     Ok(())
 }
 
+struct Theme {
+    name: &'static str,
+    dark: bool,
+    bg: egui::Color32,         // main background
+    surface: egui::Color32,    // buttons, popups
+    surface_hi: egui::Color32, // hover, selected rows, borders
+    text_box: egui::Color32,   // search box background
+    text: egui::Color32,
+    accent: egui::Color32,
+    folder: egui::Color32,
+    error: egui::Color32,
+}
+
+const fn rgb(r: u8, g: u8, b: u8) -> egui::Color32 {
+    egui::Color32::from_rgb(r, g, b)
+}
+
+const THEMES: &[Theme] = &[
+    Theme {
+        name: "Catppuccin Mocha", dark: true,
+        bg: rgb(30, 30, 46), surface: rgb(40, 40, 58), surface_hi: rgb(69, 71, 90),
+        text_box: rgb(24, 24, 37), text: rgb(205, 214, 244), accent: rgb(137, 180, 250),
+        folder: rgb(249, 226, 175), error: rgb(243, 139, 168),
+    },
+    Theme {
+        name: "Catppuccin Latte", dark: false,
+        bg: rgb(239, 241, 245), surface: rgb(230, 233, 239), surface_hi: rgb(204, 208, 218),
+        text_box: rgb(255, 255, 255), text: rgb(76, 79, 105), accent: rgb(30, 102, 245),
+        folder: rgb(223, 142, 29), error: rgb(210, 15, 57),
+    },
+    Theme {
+        name: "Nord", dark: true,
+        bg: rgb(46, 52, 64), surface: rgb(59, 66, 82), surface_hi: rgb(67, 76, 94),
+        text_box: rgb(36, 41, 51), text: rgb(216, 222, 233), accent: rgb(136, 192, 208),
+        folder: rgb(235, 203, 139), error: rgb(191, 97, 106),
+    },
+    Theme {
+        name: "Gruvbox", dark: true,
+        bg: rgb(40, 40, 40), surface: rgb(60, 56, 54), surface_hi: rgb(80, 73, 69),
+        text_box: rgb(29, 32, 33), text: rgb(235, 219, 178), accent: rgb(131, 165, 152),
+        folder: rgb(250, 189, 47), error: rgb(251, 73, 52),
+    },
+    Theme {
+        name: "Dracula", dark: true,
+        bg: rgb(40, 42, 54), surface: rgb(52, 55, 70), surface_hi: rgb(68, 71, 90),
+        text_box: rgb(33, 34, 44), text: rgb(248, 248, 242), accent: rgb(189, 147, 249),
+        folder: rgb(241, 250, 140), error: rgb(255, 85, 85),
+    },
+    Theme {
+        name: "Tokyo Night", dark: true,
+        bg: rgb(26, 27, 38), surface: rgb(36, 40, 59), surface_hi: rgb(52, 59, 88),
+        text_box: rgb(22, 22, 30), text: rgb(192, 202, 245), accent: rgb(122, 162, 247),
+        folder: rgb(224, 175, 104), error: rgb(247, 118, 142),
+    },
+];
+
+fn darken(c: egui::Color32, factor: f32) -> egui::Color32 {
+    rgb(
+        (c.r() as f32 * factor) as u8,
+        (c.g() as f32 * factor) as u8,
+        (c.b() as f32 * factor) as u8,
+    )
+}
+
 impl FileExplorer {
     fn new() -> Self {
         let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let entries = read_entries(&current_dir).unwrap_or_default();
         let (tx, rx) = mpsc::channel();
+        let history = vec![current_dir.clone()];
         Self {
             current_dir,
             entries,
@@ -152,10 +220,14 @@ impl FileExplorer {
             tx,
             rx,
             clipboard: None,
+            theme: 0,
+            history,
+            history_pos: 0,
         }
     }
 
-    fn navigate(&mut self, path: PathBuf) {
+    /// Loads a folder. Returns true if it worked. Does NOT touch history.
+    fn open_dir(&mut self, path: PathBuf) -> bool {
         match read_entries(&path) {
             Ok(entries) => {
                 self.current_dir = path;
@@ -164,9 +236,38 @@ impl FileExplorer {
                 self.selected = None;
                 self.search.clear();
                 self.renaming = None;
+                true
             }
             Err(e) => {
                 self.error = Some(format!("Can't open {}: {e}", path.display()));
+                false
+            }
+        }
+    }
+
+    /// Normal navigation: loads the folder and records it in history.
+    fn navigate(&mut self, path: PathBuf) {
+        if self.open_dir(path.clone()) && self.history[self.history_pos] != path {
+            self.history.truncate(self.history_pos + 1);
+            self.history.push(path);
+            self.history_pos += 1;
+        }
+    }
+
+    fn go_back(&mut self) {
+        if self.history_pos > 0 {
+            let path = self.history[self.history_pos - 1].clone();
+            if self.open_dir(path) {
+                self.history_pos -= 1;
+            }
+        }
+    }
+
+    fn go_forward(&mut self) {
+        if self.history_pos + 1 < self.history.len() {
+            let path = self.history[self.history_pos + 1].clone();
+            if self.open_dir(path) {
+                self.history_pos += 1;
             }
         }
     }
@@ -221,6 +322,9 @@ impl eframe::App for FileExplorer {
         let mut scroll_to_selected = false;
         let mut to_copy: Option<PathBuf> = None;
         let mut paste = false;
+        let mut new_theme: Option<usize> = None;
+        let mut go_back = false;
+        let mut go_forward = false;
 
         // ---------- Keyboard shortcuts ----------
         if !ui.ctx().egui_wants_keyboard_input() {
@@ -311,12 +415,18 @@ impl eframe::App for FileExplorer {
                 }
             }
 
-            // search, hidden toggle, escape
+            // search, hidden toggle, theme, escape
             if key(egui::Key::Slash) {
                 focus_search = true;
             }
+            if key(egui::Key::P) {
+                paste = true;
+            }
             if key(egui::Key::Period) {
                 self.show_hidden = !self.show_hidden;
+            }
+            if key(egui::Key::T) {
+                new_theme = Some((self.theme + 1) % THEMES.len());
             }
             if key(egui::Key::Escape) {
                 self.search.clear();
@@ -324,9 +434,24 @@ impl eframe::App for FileExplorer {
             }
         }
 
+        // Mouse side buttons and Alt+Arrow work even while typing
+        ui.input(|i| {
+            if i.pointer.button_pressed(egui::PointerButton::Extra1)
+                || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowLeft))
+            {
+                go_back = true;
+            }
+            if i.pointer.button_pressed(egui::PointerButton::Extra2)
+                || (i.modifiers.alt && i.key_pressed(egui::Key::ArrowRight))
+            {
+                go_forward = true;
+            }
+        });
+
+        let theme = &THEMES[self.theme];
+
         // ---------- Bottom bar: tasks + metadata ----------
         egui::Panel::bottom("status").show(ui, |ui| {
-            // Running tasks, one row each
             for task in &self.tasks {
                 ui.horizontal(|ui| {
                     ui.spinner();
@@ -350,7 +475,6 @@ impl eframe::App for FileExplorer {
             ui.horizontal(|ui| {
                 ui.weak(format!("{shown} of {} items", self.entries.len()));
 
-                // Metadata for the selected item
                 if let Some(sel) = &self.selected {
                     if let Ok(meta) = fs::metadata(sel) {
                         ui.separator();
@@ -400,9 +524,12 @@ impl eframe::App for FileExplorer {
         });
 
         // ---------- Sidebar ----------
-        egui::Panel::left("sidebar").default_size(170.0).show(ui, |ui| {
+        egui::Panel::left("sidebar").default_size(190.0).show(ui, |ui| {
             ui.add_space(6.0);
-            ui.strong("NovaFM");
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("\u{e22e}").size(30.0).color(theme.accent));
+                ui.label(egui::RichText::new("NOVAFM").strong().color(theme.accent));
+            });
             ui.separator();
             for place in &self.places {
                 let is_current = self.current_dir == place.path;
@@ -416,6 +543,21 @@ impl eframe::App for FileExplorer {
         // ---------- Main panel ----------
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(self.history_pos > 0, egui::Button::new("\u{f060}"))
+                    .clicked()
+                {
+                    go_back = true;
+                }
+                if ui
+                    .add_enabled(
+                        self.history_pos + 1 < self.history.len(),
+                        egui::Button::new("\u{f061}"),
+                    )
+                    .clicked()
+                {
+                    go_forward = true;
+                }
                 if ui.button("⬆ Up").clicked() {
                     if let Some(parent) = self.current_dir.parent() {
                         target = Some(parent.to_path_buf());
@@ -427,15 +569,31 @@ impl eframe::App for FileExplorer {
                     }
                 }
                 ui.checkbox(&mut self.show_hidden, "Hidden");
+
+                let mut chosen = self.theme;
+                egui::ComboBox::from_id_salt("theme")
+                    .selected_text(format!("\u{f1fc}  {}", THEMES[self.theme].name))
+                    .show_ui(ui, |ui| {
+                        for (i, t) in THEMES.iter().enumerate() {
+                            ui.selectable_value(&mut chosen, i, t.name);
+                        }
+                    });
+                if chosen != self.theme {
+                    new_theme = Some(chosen);
+                }
             });
 
+            // Prompt-style path bar:  $ /home/maya/projects
             ui.horizontal_wrapped(|ui| {
+                ui.label(egui::RichText::new("$").strong().color(theme.accent));
+
                 let mut crumbs: Vec<&Path> = self.current_dir.ancestors().collect();
                 crumbs.reverse();
 
                 for (i, crumb) in crumbs.into_iter().enumerate() {
-                    if i > 0 {
-                        ui.label("›");
+                    // the root crumb is already "/", so no separator after it
+                    if i > 1 {
+                        ui.label("/");
                     }
                     let name = match crumb.file_name() {
                         Some(n) => n.to_string_lossy().into_owned(),
@@ -448,12 +606,14 @@ impl eframe::App for FileExplorer {
             });
 
             if let Some(err) = &self.error {
-                ui.colored_label(egui::Color32::RED, err);
+                ui.colored_label(theme.error, format!("error: {err}"));
             }
 
             ui.horizontal(|ui| {
-                ui.label("🔍");
-                let search_box = ui.text_edit_singleline(&mut self.search);
+                ui.label(egui::RichText::new(">").strong().color(theme.accent));
+                let search_box = ui.add(
+                    egui::TextEdit::singleline(&mut self.search).hint_text("filter..."),
+                );
                 if focus_search {
                     search_box.request_focus();
                 }
@@ -488,6 +648,13 @@ impl eframe::App for FileExplorer {
                     }
 
                     let (icon, icon_color) = file_icon(entry);
+                    let icon_color = if entry.is_dir {
+                        theme.folder
+                    } else if theme.dark {
+                        icon_color
+                    } else {
+                        darken(icon_color, 0.6)
+                    };
                     let is_selected = self.selected.as_ref() == Some(&entry.path);
 
                     let font = egui::TextStyle::Body.resolve(ui.style());
@@ -640,6 +807,18 @@ impl eframe::App for FileExplorer {
                 }
             }
         }
+
+        if let Some(i) = new_theme {
+            self.theme = i;
+            apply_theme(ui.ctx(), &THEMES[i]);
+        }
+
+        if go_back {
+            self.go_back();
+        }
+        if go_forward {
+            self.go_forward();
+        }
     }
 }
 
@@ -653,6 +832,7 @@ fn setup_fonts(ctx: &egui::Context) {
         ))),
     );
 
+    // Nerd Font as a fallback for icons...
     for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
         fonts.families.entry(family).or_default().push("nerd".to_owned());
     }
@@ -660,43 +840,55 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn setup_style(ctx: &egui::Context) {
-    ctx.set_visuals(egui::Visuals::dark());
+fn apply_theme(ctx: &egui::Context, t: &Theme) {
+    ctx.set_visuals(if t.dark { egui::Visuals::dark() } else { egui::Visuals::light() });
     ctx.global_style_mut(|style| {
-        let accent = egui::Color32::from_rgb(137, 180, 250);
         let v = &mut style.visuals;
 
-        v.panel_fill = egui::Color32::from_rgb(30, 30, 46);
-        v.window_fill = egui::Color32::from_rgb(36, 36, 54);
-        v.extreme_bg_color = egui::Color32::from_rgb(24, 24, 37); // text boxes
+        v.panel_fill = t.bg;
+        v.window_fill = t.surface;
+        v.extreme_bg_color = t.text_box;
+        v.override_text_color = Some(t.text);
+        v.hyperlink_color = t.accent;
 
-        v.selection.bg_fill = egui::Color32::from_rgb(49, 50, 68);
-        v.selection.stroke = egui::Stroke::new(1.0, accent);
+        v.selection.bg_fill = t.surface_hi;
+        v.selection.stroke = egui::Stroke::new(1.0, t.accent);
 
-        v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(49, 50, 68);
-        v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(40, 40, 58);
+        v.widgets.noninteractive.bg_stroke = egui::Stroke::new(1.0, t.surface_hi);
+        v.widgets.inactive.weak_bg_fill = t.surface;
+        v.widgets.inactive.bg_stroke = egui::Stroke::new(1.0, t.surface_hi);
+        v.widgets.hovered.weak_bg_fill = t.surface_hi;
+        v.widgets.hovered.bg_stroke = egui::Stroke::new(1.0, t.accent);
+        v.widgets.active.weak_bg_fill = t.surface_hi;
+        v.widgets.active.bg_stroke = egui::Stroke::new(1.0, t.accent);
 
-        // Rounded corners on everything
-        let r = egui::CornerRadius::same(6);
-        v.widgets.noninteractive.corner_radius = r;
-        v.widgets.inactive.corner_radius = r;
-        v.widgets.hovered.corner_radius = r;
-        v.widgets.active.corner_radius = r;
-
-        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
-        style.spacing.button_padding = egui::vec2(8.0, 4.0);
-        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(16.0));
-        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(16.0));
-        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(22.0));
+        // Sharp edges everywhere
+        let sharp = egui::CornerRadius::ZERO;
+        v.widgets.noninteractive.corner_radius = sharp;
+        v.widgets.inactive.corner_radius = sharp;
+        v.widgets.hovered.corner_radius = sharp;
+        v.widgets.active.corner_radius = sharp;
+        v.widgets.open.corner_radius = sharp;
+        v.window_corner_radius = sharp;
+        v.menu_corner_radius = sharp;
 
         style.interaction.selectable_labels = false;
+        style.spacing.item_spacing = egui::vec2(8.0, 4.0);
+        style.spacing.button_padding = egui::vec2(8.0, 3.0);
+
+        // ...and monospace for all text, like a terminal
+        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::monospace(15.0));
+        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::monospace(15.0));
+        style.text_styles.insert(egui::TextStyle::Small, egui::FontId::monospace(12.0));
+        style.text_styles.insert(egui::TextStyle::Monospace, egui::FontId::monospace(15.0));
+        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::monospace(20.0));
     });
 }
 
 fn file_icon(entry: &Entry) -> (&'static str, egui::Color32) {
     use egui::Color32 as C;
     if entry.is_dir {
-        return ("\u{f07b}", C::from_rgb(249, 226, 175)); // yellow folder
+        return ("\u{f07b}", C::from_rgb(249, 226, 175));
     }
     let ext = entry
         .path
@@ -719,12 +911,16 @@ fn file_icon(entry: &Entry) -> (&'static str, egui::Color32) {
 }
 
 fn main() -> eframe::Result {
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default().with_inner_size([1000.0, 650.0]),
+        ..Default::default()
+    };
     eframe::run_native(
         "NovaFM",
-        eframe::NativeOptions::default(),
+        options,
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
-            setup_style(&cc.egui_ctx);
+            apply_theme(&cc.egui_ctx, &THEMES[0]);
             Ok(Box::new(FileExplorer::new()))
         }),
     )
