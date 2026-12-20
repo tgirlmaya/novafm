@@ -402,7 +402,7 @@ impl eframe::App for FileExplorer {
         // ---------- Sidebar ----------
         egui::Panel::left("sidebar").default_size(170.0).show(ui, |ui| {
             ui.add_space(6.0);
-            ui.strong("Places");
+            ui.strong("NovaFM");
             ui.separator();
             for place in &self.places {
                 let is_current = self.current_dir == place.path;
@@ -688,6 +688,8 @@ fn setup_style(ctx: &egui::Context) {
         style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(16.0));
         style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(16.0));
         style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(22.0));
+
+        style.interaction.selectable_labels = false;
     });
 }
 
