@@ -114,7 +114,7 @@ impl eframe::App for FileExplorer {
                     if !needle.is_empty() && !entry.name.to_lowercase().contains(&needle) {
                         continue;
                     }
-                    let icon = if entry.is_dir { "" } else { "📄" };
+                    let icon = if entry.is_dir { "\u{f07b}" } else { "\u{f15b}" };
                     let is_selected = self.selected.as_ref() == Some(&entry.path);
                     let response = ui.selectable_label(is_selected, format!("{icon} {}", entry.name));
                     
@@ -148,10 +148,30 @@ impl eframe::App for FileExplorer {
     }
 }
 
+fn setup_fonts(ctx: &egui::Context) {
+    let mut fonts = egui::FontDefinitions::default();
+
+    fonts.font_data.insert(
+        "nerd".to_owned(),
+        std::sync::Arc::new(egui::FontData::from_static(include_bytes!(
+            "../assets/JetBrainsMonoNerdFontMono-Regular.ttf"
+        ))),
+    );
+
+    for family in [egui::FontFamily::Proportional, egui::FontFamily::Monospace] {
+        fonts.families.entry(family).or_default().push("nerd".to_owned());
+    }
+
+    ctx.set_fonts(fonts);
+}
+
 fn main() -> eframe::Result {
     eframe::run_native(
         "NovaFM",
         eframe::NativeOptions::default(),
-        Box::new(|_cc| Ok(Box::new(FileExplorer::new()))),
+        Box::new(|cc| {
+            setup_fonts(&cc.egui_ctx);
+            Ok(Box::new(FileExplorer::new()))
+        }),
     )
 }
