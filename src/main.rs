@@ -12,6 +12,7 @@ struct FileExplorer {
     entries: Vec<Entry>,
     error: Option<String>,
     selected: Option<PathBuf>,
+    search: String,
 }
 
 fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
@@ -38,7 +39,7 @@ impl FileExplorer {
     fn new() -> Self {
         let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let entries = read_entries(&current_dir).unwrap_or_default();
-        Self { current_dir, entries, error: None, selected: None }
+        Self { current_dir, entries, error: None, selected: None, search: String::new() }
     }
     fn navigate(&mut self, path: PathBuf) {
         match read_entries(&path) {
@@ -47,6 +48,7 @@ impl FileExplorer {
                 self.entries = entries;
                 self.error = None;
                 self.selected = None;
+                self.search.clear();
             }
             Err(e) => {
                 self.error = Some(format!("Can't open {}: {e}", path.display()));
@@ -97,9 +99,22 @@ impl eframe::App for FileExplorer {
                 ui.colored_label(egui::Color32::RED, err);
             }
 
+            ui.horizontal(|ui| {
+                ui.label("🔍");
+                ui.text_edit_singleline(&mut self.search);
+                if ui.button("✖").clicked() {
+                    self.search.clear();
+                }
+            });
+
             egui::ScrollArea::vertical().show(ui, |ui| {
+                let needle = self.search.to_lowercase();
+                
                 for entry in &self.entries {
-                    let icon = if entry.is_dir { "📁" } else { "📄" };
+                    if !needle.is_empty() && !entry.name.to_lowercase().contains(&needle) {
+                        continue;
+                    }
+                    let icon = if entry.is_dir { "" } else { "📄" };
                     let is_selected = self.selected.as_ref() == Some(&entry.path);
                     let response = ui.selectable_label(is_selected, format!("{icon} {}", entry.name));
                     
