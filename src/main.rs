@@ -58,6 +58,7 @@ impl FileExplorer {
 impl eframe::App for FileExplorer {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut target: Option<PathBuf> = None;
+        let mut clicked: Option<PathBuf> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
             if ui.button("⬆ Up").clicked() {
@@ -74,13 +75,22 @@ impl eframe::App for FileExplorer {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 for entry in &self.entries {
                     let icon = if entry.is_dir { "📁" } else { "📄" };
+                    let is_selected = self.selected.as_ref() == Some(&entry.path);
                     let response = ui.selectable_label(false, format!("{icon} {}", entry.name));
+                    
+                    if response.clicked() {
+                        clicked = Some(entry.path.clone());
+                    }
                     if response.double_clicked() && entry.is_dir {
                         target = Some(entry.path.clone());
                     }
                 }
             });
         });
+
+        if let Some(path) = clicked {
+            self.selected = Some(path);
+        }
 
         if let Some(path) = target {
             self.navigate(path);
