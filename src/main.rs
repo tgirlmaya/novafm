@@ -62,6 +62,7 @@ impl eframe::App for FileExplorer {
         let mut target: Option<PathBuf> = None;
         let mut clicked: Option<PathBuf> = None;
         let mut to_open: Option<PathBuf> = None;
+        let mut to_trash: Option<PathBuf> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -128,6 +129,29 @@ impl eframe::App for FileExplorer {
                             to_open = Some(entry.path.clone());
                         }
                     }
+                    if response.secondary_clicked() {
+                        clicked = Some(entry.path.clone());
+                    }
+
+                    response.context_menu(|ui| {
+                        if ui.button("Open").clicked() {
+                            if entry.is_dir {
+                                target = Some(entry.path.clone());
+                            } else {
+                                to_open = Some(entry.path.clone());
+                            }
+                            ui.close();
+                        }
+                        if ui.button("Copy path").clicked() {
+                            ui.ctx().copy_text(entry.path.display().to_string());
+                            ui.close();
+                        }
+                        ui.separator();
+                        if ui.button("Move to Trash").clicked() {
+                            to_trash = Some(entry.path.clone());
+                            ui.close();
+                        }
+                    });
                 }
             });
         });
@@ -143,6 +167,18 @@ impl eframe::App for FileExplorer {
         if let Some(path) = to_open {
             if let Err(e) = open::that_detached(&path) {
                 self.error = Some(format!("Can't open {}: {e}", path.display()));
+            }
+        }
+
+        if let Some(path) = to_trash {
+            match trash::delete(&path) {
+                Ok(()) => {
+                    let dir = self.current_dir.clone();
+                    self.navigate(dir);
+                }
+                Err(e) => {
+                    self.error = Some(format!("Can't trash {}: {e}", path.display()));
+                }
             }
         }
     }
