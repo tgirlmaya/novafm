@@ -5,6 +5,7 @@ struct Entry {
     name: String,
     path: PathBuf,
     is_dir: bool,
+    is_hidden: bool,
 }
 
 struct FileExplorer {
@@ -16,19 +17,22 @@ struct FileExplorer {
     renaming: Option<PathBuf>,
     rename_text: String,
     pending_g: bool,
+    show_hidden: bool,
 }
 
 fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
     let mut entries = Vec::new();
     for item in fs::read_dir(dir)? {
         let item = item?;
+        let name = item.file_name().to_string_lossy().into_owned();
         entries.push(Entry {
-            name: item.file_name().to_string_lossy().into_owned(),
+            is_hidden: name.starts_with('.'),
+            name,
             path: item.path(),
             is_dir: item.path().is_dir(),
         });
     }
-    
+
     entries.sort_by(|a, b| {
         b.is_dir
             .cmp(&a.is_dir)
@@ -42,17 +46,19 @@ impl FileExplorer {
     fn new() -> Self {
         let current_dir = std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."));
         let entries = read_entries(&current_dir).unwrap_or_default();
-        Self { 
-            current_dir, 
-            entries, 
-            error: None, 
-            selected: None, 
+        Self {
+            current_dir,
+            entries,
+            error: None,
+            selected: None,
             search: String::new(),
             renaming: None,
             rename_text: String::new(),
             pending_g: false,
+            show_hidden: false,
         }
     }
+
     fn navigate(&mut self, path: PathBuf) {
         match read_entries(&path) {
             Ok(entries) => {
@@ -66,6 +72,13 @@ impl FileExplorer {
             Err(e) => {
                 self.error = Some(format!("Can't open {}: {e}", path.display()));
             }
+        }
+    }
+
+    /// Re-read the current folder without touching search or selection.
+    fn reload(&mut self) {
+        if let Ok(entries) = read_entries(&self.current_dir) {
+            self.entries = entries;
         }
     }
 }
@@ -82,7 +95,8 @@ impl eframe::App for FileExplorer {
         let mut focus_search = false;
         let mut scroll_to_selected = false;
 
-                if !ui.ctx().egui_wants_keyboard_input() {
+        // ---------- Keyboard shortcuts ----------
+        if !ui.ctx().egui_wants_keyboard_input() {
             let key = |k: egui::Key| ui.input(|i| i.key_pressed(k));
             let shift = ui.input(|i| i.modifiers.shift);
 
@@ -90,12 +104,16 @@ impl eframe::App for FileExplorer {
             let visible: Vec<&Entry> = self
                 .entries
                 .iter()
-                .filter(|e| needle.is_empty() || e.name.to_lowercase().contains(&needle))
+                .filter(|e| {
+                    (self.show_hidden || !e.is_hidden)
+                        && (needle.is_empty() || e.name.to_lowercase().contains(&needle))
+                })
                 .collect();
             let current = visible
                 .iter()
                 .position(|e| Some(&e.path) == self.selected.as_ref());
 
+            // movement
             let mut new_sel: Option<PathBuf> = None;
             if !visible.is_empty() {
                 if key(egui::Key::J) {
@@ -124,6 +142,7 @@ impl eframe::App for FileExplorer {
                 }
             }
 
+            // any key other than g cancels a half-typed "gg"
             let other_key = ui.input(|i| {
                 i.events.iter().any(|e| {
                     matches!(e, egui::Event::Key { pressed: true, key, .. } if *key != egui::Key::G)
@@ -138,12 +157,14 @@ impl eframe::App for FileExplorer {
                 scroll_to_selected = true;
             }
 
+            // navigation
             if key(egui::Key::H) || key(egui::Key::Backspace) {
                 if let Some(parent) = self.current_dir.parent() {
                     target = Some(parent.to_path_buf());
                 }
             }
 
+            // actions on the selected item
             if let Some(sel) = &self.selected {
                 if key(egui::Key::L) || key(egui::Key::Enter) {
                     if sel.is_dir() {
@@ -160,8 +181,12 @@ impl eframe::App for FileExplorer {
                 }
             }
 
+            // search, hidden toggle, escape
             if key(egui::Key::Slash) {
                 focus_search = true;
+            }
+            if key(egui::Key::Period) {
+                self.show_hidden = !self.show_hidden;
             }
             if key(egui::Key::Escape) {
                 self.search.clear();
@@ -169,6 +194,34 @@ impl eframe::App for FileExplorer {
             }
         }
 
+        // ---------- Status bar (must come before CentralPanel) ----------
+        egui::Panel::bottom("status").show(ui, |ui| {
+            let needle = self.search.to_lowercase();
+            let shown = self
+                .entries
+                .iter()
+                .filter(|e| {
+                    (self.show_hidden || !e.is_hidden)
+                        && (needle.is_empty() || e.name.to_lowercase().contains(&needle))
+                })
+                .count();
+
+            ui.horizontal(|ui| {
+                ui.weak(format!("{shown} of {} items", self.entries.len()));
+                if let Some(sel) = &self.selected {
+                    ui.separator();
+                    if let Some(name) = sel.file_name() {
+                        ui.label(name.to_string_lossy().into_owned());
+                    }
+                }
+                if self.show_hidden {
+                    ui.separator();
+                    ui.label("showing hidden");
+                }
+            });
+        });
+
+        // ---------- Main panel ----------
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
                 if ui.button("⬆ Up").clicked() {
@@ -181,6 +234,7 @@ impl eframe::App for FileExplorer {
                         target = Some(home);
                     }
                 }
+                ui.checkbox(&mut self.show_hidden, "Hidden");
             });
 
             ui.horizontal_wrapped(|ui| {
@@ -195,7 +249,7 @@ impl eframe::App for FileExplorer {
                         Some(n) => n.to_string_lossy().into_owned(),
                         None => crumb.display().to_string(),
                     };
-                    if ui.button(name).clicked() {
+                    if ui.add(egui::Button::new(name).frame(false)).clicked() {
                         target = Some(crumb.to_path_buf());
                     }
                 }
@@ -211,39 +265,57 @@ impl eframe::App for FileExplorer {
                 if focus_search {
                     search_box.request_focus();
                 }
-                if ui.button("X").clicked() {
+                if ui.button("✖").clicked() {
                     self.search.clear();
                 }
             });
 
             egui::ScrollArea::vertical().show(ui, |ui| {
                 let needle = self.search.to_lowercase();
-                
+
                 for entry in &self.entries {
                     if !needle.is_empty() && !entry.name.to_lowercase().contains(&needle) {
+                        continue;
+                    }
+                    if entry.is_hidden && !self.show_hidden {
                         continue;
                     }
                     if self.renaming.as_ref() == Some(&entry.path) {
                         let edit = ui.text_edit_singleline(&mut self.rename_text);
                         if edit.lost_focus() {
                             if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                finish_rename = Some((entry.path.clone(), self.rename_text.clone()));
+                                finish_rename =
+                                    Some((entry.path.clone(), self.rename_text.clone()));
                             } else {
-                                cancel_rename = true
+                                cancel_rename = true;
                             }
                         } else if !edit.has_focus() {
                             edit.request_focus();
                         }
                         continue;
                     }
-                    let icon = if entry.is_dir { "\u{f07b}" } else { "\u{f15b}" };
+
+                    let (icon, icon_color) = file_icon(entry);
                     let is_selected = self.selected.as_ref() == Some(&entry.path);
-                    let response = ui.selectable_label(is_selected, format!("{icon} {}", entry.name));
+
+                    let font = egui::TextStyle::Body.resolve(ui.style());
+                    let mut job = egui::text::LayoutJob::default();
+                    job.append(
+                        &format!("{icon}  "),
+                        0.0,
+                        egui::TextFormat { font_id: font.clone(), color: icon_color, ..Default::default() },
+                    );
+                    job.append(
+                        &entry.name,
+                        0.0,
+                        egui::TextFormat { font_id: font, color: ui.visuals().text_color(), ..Default::default() },
+                    );
+                    let response = ui.selectable_label(is_selected, job);
 
                     if is_selected && scroll_to_selected {
                         response.scroll_to_me(None);
                     }
-                    
+
                     if response.clicked() {
                         clicked = Some(entry.path.clone());
                     }
@@ -285,6 +357,7 @@ impl eframe::App for FileExplorer {
             });
         });
 
+        // ---------- Apply the recorded actions ----------
         if let Some(path) = clicked {
             self.selected = Some(path);
         }
@@ -325,8 +398,7 @@ impl eframe::App for FileExplorer {
             } else {
                 match fs::rename(&old_path, &new_path) {
                     Ok(()) => {
-                        let dir = self.current_dir.clone();
-                        self.navigate(dir);
+                        self.reload();
                         self.selected = Some(new_path);
                     }
                     Err(e) => {
@@ -339,8 +411,8 @@ impl eframe::App for FileExplorer {
         if let Some(path) = to_trash {
             match trash::delete(&path) {
                 Ok(()) => {
-                    let dir = self.current_dir.clone();
-                    self.navigate(dir);
+                    self.reload();
+                    self.selected = None;
                 }
                 Err(e) => {
                     self.error = Some(format!("Can't trash {}: {e}", path.display()));
@@ -367,12 +439,69 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
+fn setup_style(ctx: &egui::Context) {
+    ctx.set_visuals(egui::Visuals::dark());
+    ctx.global_style_mut(|style| {
+        let accent = egui::Color32::from_rgb(137, 180, 250);
+        let v = &mut style.visuals;
+
+        v.panel_fill = egui::Color32::from_rgb(30, 30, 46);
+        v.window_fill = egui::Color32::from_rgb(36, 36, 54);
+        v.extreme_bg_color = egui::Color32::from_rgb(24, 24, 37); // text boxes
+
+        v.selection.bg_fill = egui::Color32::from_rgb(49, 50, 68);
+        v.selection.stroke = egui::Stroke::new(1.0, accent);
+
+        v.widgets.hovered.weak_bg_fill = egui::Color32::from_rgb(49, 50, 68);
+        v.widgets.inactive.weak_bg_fill = egui::Color32::from_rgb(40, 40, 58);
+
+        // Rounded corners on everything
+        let r = egui::CornerRadius::same(6);
+        v.widgets.noninteractive.corner_radius = r;
+        v.widgets.inactive.corner_radius = r;
+        v.widgets.hovered.corner_radius = r;
+        v.widgets.active.corner_radius = r;
+
+        style.spacing.item_spacing = egui::vec2(8.0, 6.0);
+        style.spacing.button_padding = egui::vec2(8.0, 4.0);
+        style.text_styles.insert(egui::TextStyle::Body, egui::FontId::proportional(16.0));
+        style.text_styles.insert(egui::TextStyle::Button, egui::FontId::proportional(16.0));
+        style.text_styles.insert(egui::TextStyle::Heading, egui::FontId::proportional(22.0));
+    });
+}
+
+fn file_icon(entry: &Entry) -> (&'static str, egui::Color32) {
+    use egui::Color32 as C;
+    if entry.is_dir {
+        return ("\u{f07b}", C::from_rgb(249, 226, 175)); // yellow folder
+    }
+    let ext = entry
+        .path
+        .extension()
+        .map(|e| e.to_string_lossy().to_lowercase())
+        .unwrap_or_default();
+
+    match ext.as_str() {
+        "rs" => ("\u{e7a8}", C::from_rgb(250, 179, 135)),
+        "toml" | "json" | "yaml" | "yml" => ("\u{f013}", C::from_rgb(166, 173, 200)),
+        "md" | "txt" => ("\u{f15c}", C::from_rgb(205, 214, 244)),
+        "png" | "jpg" | "jpeg" | "gif" | "webp" | "svg" => ("\u{f1c5}", C::from_rgb(203, 166, 247)),
+        "mp3" | "wav" | "flac" | "ogg" => ("\u{f1c7}", C::from_rgb(245, 194, 231)),
+        "mp4" | "mkv" | "webm" => ("\u{f1c8}", C::from_rgb(243, 139, 168)),
+        "zip" | "tar" | "gz" | "7z" => ("\u{f1c6}", C::from_rgb(249, 226, 175)),
+        "pdf" => ("\u{f1c1}", C::from_rgb(243, 139, 168)),
+        "py" | "js" | "ts" | "c" | "cpp" | "lua" | "luau" | "sh" => ("\u{f121}", C::from_rgb(166, 227, 161)),
+        _ => ("\u{f15b}", C::from_rgb(147, 153, 178)),
+    }
+}
+
 fn main() -> eframe::Result {
     eframe::run_native(
         "NovaFM",
         eframe::NativeOptions::default(),
         Box::new(|cc| {
             setup_fonts(&cc.egui_ctx);
+            setup_style(&cc.egui_ctx);
             Ok(Box::new(FileExplorer::new()))
         }),
     )
