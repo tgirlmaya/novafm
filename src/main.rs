@@ -15,6 +15,7 @@ struct FileExplorer {
     search: String,
     renaming: Option<PathBuf>,
     rename_text: String,
+    pending_g: bool,
 }
 
 fn read_entries(dir: &Path) -> io::Result<Vec<Entry>> {
@@ -48,7 +49,8 @@ impl FileExplorer {
             selected: None, 
             search: String::new(),
             renaming: None,
-            rename_text: String::new()
+            rename_text: String::new(),
+            pending_g: false,
         }
     }
     fn navigate(&mut self, path: PathBuf) {
@@ -77,6 +79,95 @@ impl eframe::App for FileExplorer {
         let mut start_rename: Option<PathBuf> = None;
         let mut finish_rename: Option<(PathBuf, String)> = None;
         let mut cancel_rename = false;
+        let mut focus_search = false;
+        let mut scroll_to_selected = false;
+
+                if !ui.ctx().egui_wants_keyboard_input() {
+            let key = |k: egui::Key| ui.input(|i| i.key_pressed(k));
+            let shift = ui.input(|i| i.modifiers.shift);
+
+            let needle = self.search.to_lowercase();
+            let visible: Vec<&Entry> = self
+                .entries
+                .iter()
+                .filter(|e| needle.is_empty() || e.name.to_lowercase().contains(&needle))
+                .collect();
+            let current = visible
+                .iter()
+                .position(|e| Some(&e.path) == self.selected.as_ref());
+
+            let mut new_sel: Option<PathBuf> = None;
+            if !visible.is_empty() {
+                if key(egui::Key::J) {
+                    let i = match current {
+                        Some(i) => (i + 1).min(visible.len() - 1),
+                        None => 0,
+                    };
+                    new_sel = Some(visible[i].path.clone());
+                }
+                if key(egui::Key::K) {
+                    let i = match current {
+                        Some(i) => i.saturating_sub(1),
+                        None => 0,
+                    };
+                    new_sel = Some(visible[i].path.clone());
+                }
+                if key(egui::Key::G) {
+                    if shift {
+                        new_sel = Some(visible[visible.len() - 1].path.clone());
+                    } else if self.pending_g {
+                        new_sel = Some(visible[0].path.clone());
+                        self.pending_g = false;
+                    } else {
+                        self.pending_g = true;
+                    }
+                }
+            }
+
+            let other_key = ui.input(|i| {
+                i.events.iter().any(|e| {
+                    matches!(e, egui::Event::Key { pressed: true, key, .. } if *key != egui::Key::G)
+                })
+            });
+            if other_key {
+                self.pending_g = false;
+            }
+
+            if let Some(p) = new_sel {
+                self.selected = Some(p);
+                scroll_to_selected = true;
+            }
+
+            if key(egui::Key::H) || key(egui::Key::Backspace) {
+                if let Some(parent) = self.current_dir.parent() {
+                    target = Some(parent.to_path_buf());
+                }
+            }
+
+            if let Some(sel) = &self.selected {
+                if key(egui::Key::L) || key(egui::Key::Enter) {
+                    if sel.is_dir() {
+                        target = Some(sel.clone());
+                    } else {
+                        to_open = Some(sel.clone());
+                    }
+                }
+                if key(egui::Key::X) || key(egui::Key::Delete) {
+                    to_trash = Some(sel.clone());
+                }
+                if key(egui::Key::R) || key(egui::Key::F2) {
+                    start_rename = Some(sel.clone());
+                }
+            }
+
+            if key(egui::Key::Slash) {
+                focus_search = true;
+            }
+            if key(egui::Key::Escape) {
+                self.search.clear();
+                self.selected = None;
+            }
+        }
 
         egui::CentralPanel::default().show(ui, |ui| {
             ui.horizontal(|ui| {
@@ -116,8 +207,11 @@ impl eframe::App for FileExplorer {
 
             ui.horizontal(|ui| {
                 ui.label("🔍");
-                ui.text_edit_singleline(&mut self.search);
-                if ui.button("✖").clicked() {
+                let search_box = ui.text_edit_singleline(&mut self.search);
+                if focus_search {
+                    search_box.request_focus();
+                }
+                if ui.button("X").clicked() {
                     self.search.clear();
                 }
             });
@@ -145,6 +239,10 @@ impl eframe::App for FileExplorer {
                     let icon = if entry.is_dir { "\u{f07b}" } else { "\u{f15b}" };
                     let is_selected = self.selected.as_ref() == Some(&entry.path);
                     let response = ui.selectable_label(is_selected, format!("{icon} {}", entry.name));
+
+                    if is_selected && scroll_to_selected {
+                        response.scroll_to_me(None);
+                    }
                     
                     if response.clicked() {
                         clicked = Some(entry.path.clone());
