@@ -59,6 +59,7 @@ impl eframe::App for FileExplorer {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         let mut target: Option<PathBuf> = None;
         let mut clicked: Option<PathBuf> = None;
+        let mut to_open: Option<PathBuf> = None;
 
         egui::CentralPanel::default().show(ui, |ui| {
             if ui.button("⬆ Up").clicked() {
@@ -81,8 +82,12 @@ impl eframe::App for FileExplorer {
                     if response.clicked() {
                         clicked = Some(entry.path.clone());
                     }
-                    if response.double_clicked() && entry.is_dir {
-                        target = Some(entry.path.clone());
+                    if response.double_clicked() {
+                        if entry.is_dir {
+                            target = Some(entry.path.clone());
+                        } else {
+                            to_open = Some(entry.path.clone());
+                        }
                     }
                 }
             });
@@ -94,6 +99,12 @@ impl eframe::App for FileExplorer {
 
         if let Some(path) = target {
             self.navigate(path);
+        }
+
+        if let Some(path) = to_open {
+            if let Err(e) = open::that_detached(&path) {
+                self.error = Some(format!("Can't open {}: {e}", path.display()));
+            }
         }
     }
 }
